@@ -1,134 +1,195 @@
-# combine_all_new — AIREADME
+# combine_all_new: AIREADME (Architecture & Design Decisions)
 
-> 本文件僅供 Antigravity 內部參考，作為專案架構與設計決策的唯一可信來源。
+> The internal design reference for v2 and the single source of truth for its architecture and design decisions. It is also given as context to AI coding assistants.
 
-## 專案概覽
+## Project Overview
 
-VR-BCI 音遊校準系統：透過 EEG 腦波訊號控制 OSU Mania 4K 音遊，搭配 RL（Contextual Bandit）自動校準 DL 分類模型。
+A VR-BCI rhythm-game calibration system. EEG signals control an osu!mania 4K rhythm game, and an RL agent (a contextual bandit) calibrates the DL classifier automatically.
 
-## 核心架構
+## Architecture
 
 ```
 combine_all_new/
-├── main.py                    # 入口
-├── config.py                  # 全域不變常數（EEG/TCP/遊戲/RL/路徑）
-├── global_state.py            # 全域可變狀態（buffer/路徑/即時狀態）
-├── log_class.py               # Tee stdout 至 log
-├── rl_pretrain.py             # 離線 RL Pretrain 腳本
+├── main.py                    # Entry point
+├── config.py                  # Global immutable constants (EEG / TCP / game / RL / paths)
+├── global_state.py            # Global mutable state (buffers / paths / live status)
+├── log_class.py               # Tee stdout to a log file
+├── rl_pretrain.py             # Offline RL pretraining script
 │
-├── core/                      # 遊戲流程控制
-│   ├── app_controller.py      # MainController 主控台
-│   ├── level_runner.py        # 單首歌曲遊玩迴圈
-│   ├── intermission.py        # 結算畫面 + Train/Calib
-│   ├── rl_loop.py             # RL 閉環背景線程（緩衝型滾動進化）
-│   ├── test_model_runner.py   # 模型測試
-│   └── account_manager.py     # 帳號管理
+├── core/                      # Game-flow control
+│   ├── app_controller.py      # MainController
+│   ├── level_runner.py        # Play loop for a single song
+│   ├── intermission.py        # Results screen + train / calibrate
+│   ├── rl_loop.py             # RL closed-loop background thread (buffered rolling evolution)
+│   ├── test_model_runner.py   # Model testing
+│   └── account_manager.py     # Account management
 │
-├── eeg/                       # EEG 子系統
-│   ├── config.py              # ⚠ shim → re-export root config.py
-│   ├── global_state.py        # ⚠ shim → re-export root global_state.py
-│   ├── eeg_reader.py          # LSL 讀取 + CSV 記錄
-│   ├── eeg_predictor.py       # 背景推論線程（threading.Lock 保護）
-│   ├── eeg_trainer.py         # 訓練 Pipeline
-│   ├── braindecode_trainer.py # Braindecode 訓練器
-│   ├── eeg_model.py           # EEGNet 模型定義
-│   ├── data_loader.py         # 資料載入 + RL v1/v2 Dataset
-│   ├── model_interface.py     # 模型管理門面
-│   ├── preprocess.py          # 前處理 (demean, bandpass)
-│   ├── lsl_utils.py           # LSL inlet 建立
-│   └── tcp_utils.py           # TCP Server/Client
+├── eeg/                       # EEG subsystem
+│   ├── config.py              # ⚠ shim → re-exports root config.py
+│   ├── global_state.py        # ⚠ shim → re-exports root global_state.py
+│   ├── eeg_reader.py          # LSL acquisition + CSV logging
+│   ├── eeg_predictor.py       # Background inference thread (protected by threading.Lock)
+│   ├── eeg_trainer.py         # Training pipeline
+│   ├── braindecode_trainer.py # Braindecode trainer
+│   ├── eeg_model.py           # EEGNet model definition
+│   ├── data_loader.py         # Data loading + RL v1/v2 datasets
+│   ├── model_interface.py     # Model-management facade
+│   ├── preprocess.py          # Preprocessing (demean, bandpass)
+│   ├── lsl_utils.py           # LSL inlet creation
+│   └── tcp_utils.py           # TCP server / client
 │
-├── rl/                        # RL 子系統
+├── rl/                        # RL subsystem
 │   ├── bandit.py              # NeuralUCB + UpdateScheduler + ExperienceReplayMemory
-│   ├── rl_interface.py        # RL 介面 (Bandit + Normalizer + Scheduler)
-│   └── rl_pretrain/           # 離線 pretrain 資料 + log
-│       └── data/              # pretrain .pt 檔（Stable_Buffer 來源）
+│   ├── rl_interface.py        # RL interface (bandit + normalizer + scheduler)
+│   └── rl_pretrain/           # Offline pretraining data + logs
+│       └── data/              # Pretraining .pt files (source of the stable buffer)
 │
-└── osu/                       # OSU Mania 遊戲介面
+└── osu/                       # osu!mania game interface
     ├── osu_interface.py
     ├── osu_parser.py
     └── game_view.py
 ```
 
-## RL Loop 架構：緩衝型滾動進化
+### Module Dependencies
 
-### 設計原則
-- **拒絕高頻更新**：歌曲進行中 DL 維持 DL_n 不動
-- **積分制推進**：UpdateScheduler(scoreThreshold=7.0) 累積滿分才觸發 DL_n → DL_{n+1}
-- **Experience Replay 防護**：混合 Stable_Buffer(30%) + Dynamic_Buffer(70%) 防止過擬合
-- **即時模型同步**：更新後使用 threading.Lock 安全切換 predictor 模型
-- **即時資料來源**：從 global_state.eeg_buffer + prob_buffer 取 real-time data（不讀歷史 .pt）
+`core/app_controller.py` is the composition root: it builds every subsystem and hands the instances to the flow modules.
 
-### 兩階段架構 (rl_loop.py)
+```mermaid
+flowchart TD
+    main["main.py"] --> app["core/app_controller.py<br/>(composition root)"]
 
-**Phase 1 — 即時資料蒐集（每 3 秒一次）**
-- 從 global_state.eeg_buffer 擷取 EEG snapshot + prob_buffer 取最新預測機率
-- 前處理（demean + bandpass）→ extract context → Bandit 決策 → UpdateScheduler 累積
-- DL 不動，只暫存 pending records
+    app --> acct["core/account_manager.py"]
+    app --> lvl["core/level_runner.py"]
+    app --> inter["core/intermission.py"]
+    app --> test["core/test_model_runner.py"]
+    app --> rlloop["core/rl_loop.py"]
 
-**Phase 2 — 條件觸發更新（shouldUpdate 時）**
-- ExperienceReplayMemory.sample(30% stable + 70% dynamic)
+    app --> osu["osu/osu_interface.py"]
+    lvl --> parser["osu/osu_parser.py"]
+
+    app --> rli["rl/rl_interface.py"]
+    rli --> bandit["rl/bandit.py"]
+    rlloop --> bandit
+    inter --> bandit
+    rlloop --> pps["eeg/preprocess.py"]
+
+    app --> mi["eeg/model_interface.py"]
+    app --> lsl["eeg/lsl_utils.py"]
+    app --> tcp["eeg/tcp_utils.py"]
+    mi --> reader["eeg/eeg_reader.py"]
+    mi --> pred["eeg/eeg_predictor.py"]
+    mi --> trainer["eeg/eeg_trainer.py"]
+    mi --> loader["eeg/data_loader.py"]
+    trainer --> bd["eeg/braindecode_trainer.py"]
+    trainer --> model["eeg/eeg_model.py"]
+    pred --> model
+    pred --> pps
+```
+
+## RL Loop Architecture: Buffered Rolling Evolution
+
+### Design Principles
+
+- **No high-frequency updates.** The DL model stays at DL_n while a song plays.
+- **Score-based progression.** UpdateScheduler (scoreThreshold = 7.0) triggers DL_n → DL_{n+1} only after enough score accumulates.
+- **Experience-replay protection.** A mix of the stable buffer (30 %) and the dynamic buffer (70 %) prevents overfitting.
+- **Live model sync.** After an update, the predictor's model is swapped safely under a threading.Lock.
+- **Real-time data source.** Live data comes from global_state.eeg_buffer + prob_buffer; historical .pt files are not read.
+
+### Two-Phase Architecture (`rl_loop.py`)
+
+```mermaid
+flowchart TD
+    subgraph P1["Phase 1: real-time collection (every 3 s)"]
+        A["EEG snapshot from eeg_buffer<br/>+ latest probs from prob_buffer"] --> B["Preprocess (demean + bandpass)"]
+        B --> C["Extract context"]
+        C --> D["Bandit decision"]
+        D --> E["UpdateScheduler accumulates score<br/>(DL frozen, records kept as pending)"]
+    end
+    E --> F{"shouldUpdate?"}
+    F -->|no| A
+    F -->|yes| G
+    subgraph P2["Phase 2: conditional update"]
+        G["ExperienceReplayMemory.sample<br/>(30% stable + 70% dynamic)"] --> H["model_interface.train_rl_loop_update()<br/>DL_n -> DL_n+1"]
+        H --> I["eeg_predictor.reload_model() (lock)"]
+        I --> J["Bandit reward update"]
+    end
+    J --> A
+```
+
+**Phase 1: real-time data collection (every 3 seconds)**
+
+- Takes an EEG snapshot from global_state.eeg_buffer and the latest prediction probabilities from prob_buffer.
+- Preprocessing (demean + bandpass) → context extraction → bandit decision → UpdateScheduler accumulation.
+- The DL model is not touched. Records are kept as pending.
+
+**Phase 2: conditional update (when shouldUpdate)**
+
+- ExperienceReplayMemory.sample (30 % stable + 70 % dynamic)
 - model_interface.train_rl_loop_update() → DL_{n+1}
-- eeg_predictor.reload_model() 🔒 Lock
-- Bandit reward 更新
+- eeg_predictor.reload_model() 🔒 lock
+- Bandit reward update
 
-### 歌曲結束時
-- intermission 中 DL + RL 無條件更新一次（不用 UpdateScheduler）
-- save_hq_buffer() 持久化 Dynamic_Buffer → account/{user}/hq_buffer.pt
+### At the End of a Song
 
-## ExperienceReplayMemory 雙重緩衝
+- In the intermission, DL + RL are each updated once, unconditionally (the UpdateScheduler is bypassed).
+- save_hq_buffer() persists the dynamic buffer → account/{user}/hq_buffer.pt
 
-| 緩衝區 | 來源 | 行為 | 抽樣比例 |
+## ExperienceReplayMemory: Dual Buffer
+
+| Buffer | Source | Behavior | Sampling ratio |
 |---|---|---|---|
-| Stable_Buffer | rl/rl_pretrain/data/*.pt | 啟動時一次性載入，只讀 | 30% |
-| Dynamic_Buffer | 遊玩中 INCLUDE/HIGH_WEIGHT 資料 | 持續累積，deque(maxlen=2000) | 70% |
+| Stable_Buffer | rl/rl_pretrain/data/*.pt | Loaded once at startup, read-only | 30 % |
+| Dynamic_Buffer | INCLUDE / HIGH_WEIGHT data collected during play | Grows continuously, deque(maxlen=2000) | 70 % |
 
-### 持久化
-- save_buffer(): 取 Dynamic_Buffer 中 qualityScore 最高前 100 筆 → hq_buffer.pt
-- load_buffer(): 啟動時嘗試載入 hq_buffer.pt 預填 Dynamic_Buffer
+### Persistence
 
-## 多線程安全
+- save_buffer(): keeps the top 100 samples of the dynamic buffer by qualityScore → hq_buffer.pt
+- load_buffer(): at startup, tries to load hq_buffer.pt to pre-fill the dynamic buffer
 
-| 共享資源 | 保護機制 |
+## Thread Safety
+
+| Shared resource | Protection |
 |---|---|
 | eeg_predictor.model | threading.Lock (modelLock) |
-| global_state.NOW_FT_CHECKPOINT | 先寫 path → acquire lock → reload |
+| global_state.NOW_FT_CHECKPOINT | write the path first → acquire lock → reload |
 
-## Bandit Action 品質分數
+## Bandit Action Quality Scores
 
-| Action | 分數 | 效果 |
+| Action | Score | Effect |
 |---|---|---|
-| HIGH_WEIGHT | 2.0 | stride 減半 |
-| INCLUDE | 1.0 | 標準 stride |
-| LOW_WEIGHT | 0.7 | stride 加倍 |
+| HIGH_WEIGHT | 2.0 | stride halved |
+| INCLUDE | 1.0 | standard stride |
+| LOW_WEIGHT | 0.7 | stride doubled |
 
-Action 空間定義（n_actions=3）：
-- A0 - INCLUDE: 納入訓練 buffer（預設行為）
-- A1 - HIGH_WEIGHT: 高權重納入 buffer
-- A2 - LOW_WEIGHT: 低權重納入 buffer
+Action space (n_actions = 3):
 
-## Context 定義（3 維）
+- A0 · INCLUDE: add to the training buffer (default behavior)
+- A1 · HIGH_WEIGHT: add to the buffer with high weight
+- A2 · LOW_WEIGHT: add to the buffer with low weight
 
-context 為從 EEG data 濃縮出的狀態描述，不包含 deltaLoss（deltaLoss 僅用於 reward 計算）。
+## Context Definition (3-D)
 
-| Index | 名稱 | 來源 |
+The context is a compact description of the state, distilled from the EEG data. It does not include deltaLoss, which is used only to compute the reward.
+
+| Index | Name | Source |
 |---|---|---|
-| 0 | MEAN_ENTROPY | DL 預測的 class distribution entropy |
-| 1 | MEAN_MARGIN | top-1 與 top-2 class probability 差值 |
-| 2 | ALPHA_POWER_NORM | C3/Cz/C4 通道 Alpha Band (8-13Hz) 能量 |
+| 0 | MEAN_ENTROPY | Entropy of the DL-predicted class distribution |
+| 1 | MEAN_MARGIN | Difference between the top-1 and top-2 class probabilities |
+| 2 | ALPHA_POWER_NORM | Alpha-band (8–13 Hz) power over channels C3 / Cz / C4 |
 
-## ContextNormalizer（EMA + sigmoid）
+## ContextNormalizer (EMA + Sigmoid)
 
-- 使用 EMA (α=0.05) 追蹤 mean 和 variance，替代 running min-max 避免離群值永久發散
-- z-score → sigmoid 壓縮至 [0, 1]
-- 第一筆回傳中性值 0.5
+- Tracks the mean and variance with an EMA (α = 0.05). This replaces running min-max, under which a single outlier could leave the range permanently stretched.
+- z-score → sigmoid, squashed into [0, 1]
+- The first sample returns the neutral value 0.5
 
-## 關鍵超參數
+## Key Hyperparameters
 
-- `scoreThreshold = 7.0` — UpdateScheduler 觸發閾值
-- `maxDynamicSize = 2000` — Dynamic_Buffer 容量
-- `stableRatio = 0.3` — Stable_Buffer 抄樣比例
-- `topK = 100` — save_buffer 保留筆數
-- `rl_ft_pipeline.epochs = 3` — RL Loop fine-tune epoch 數
-- `context_dim = 3` — context 維度（entropy, margin, alpha_power）
-- `n_actions = 3` — BanditAction 數量（INCLUDE / HIGH_WEIGHT / LOW_WEIGHT）
+- `scoreThreshold = 7.0`: UpdateScheduler trigger threshold
+- `maxDynamicSize = 2000`: dynamic buffer capacity
+- `stableRatio = 0.3`: stable-buffer sampling ratio
+- `topK = 100`: number of samples kept by save_buffer
+- `rl_ft_pipeline.epochs = 3`: fine-tuning epochs per RL-loop update
+- `context_dim = 3`: context dimension (entropy, margin, alpha power)
+- `n_actions = 3`: number of BanditActions (INCLUDE / HIGH_WEIGHT / LOW_WEIGHT)
